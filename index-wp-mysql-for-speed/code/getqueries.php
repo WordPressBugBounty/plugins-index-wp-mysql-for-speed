@@ -130,8 +130,60 @@ class ImfsQueries {
   public static function stripPrefix( $name ) {
     global $wpdb;
     $pattern = '/^' . $wpdb->prefix . '/';
+    $result  = preg_replace( $pattern, '', $name );
+    if ( $result === $name && $wpdb->base_prefix !== $wpdb->prefix ) {
+      /* A global table (users, usermeta) has the base prefix, see prefix(). */
+      $global = preg_replace( '/^' . $wpdb->base_prefix . '/', '', $name );
+      if ( in_array( $global, $wpdb->global_tables, true ) ) {
+        $result = $global;
+      }
+    }
 
-    return preg_replace( $pattern, '', $name );
+    return $result;
+  }
+
+  /** Add the table prefix to a WordPress table name.
+   *
+   * Global tables (users, usermeta) are shared by the whole network and always have the base
+   * prefix. On a multisite network whose main site isn't blog 1, $wpdb->prefix is the main
+   * site's own prefix (e.g. wp_26_), and wp_26_usermeta doesn't exist.
+   *
+   * @param string $name unprefixed table name, e.g. usermeta
+   *
+   * @return string prefixed table name, e.g. wp_usermeta
+   */
+  public static function prefix( $name ) {
+    global $wpdb;
+
+    return ( in_array( $name, $wpdb->global_tables, true ) ? $wpdb->base_prefix : $wpdb->prefix ) . $name;
+  }
+
+  /** The tables this plugin reindexes, prefixed and quoted for an SQL IN list.
+   * @return string
+   */
+  private static function tableList() {
+    $names = [];
+    foreach ( [
+      'postmeta', 'termmeta', 'usermeta', 'posts', 'comments', 'options', 'users', 'commentmeta',
+      'woocommerce_order_itemmeta', 'wc_orders_meta', 'automatewoo_log_meta',
+    ] as $name ) {
+      $names[] = "'" . self::prefix( $name ) . "'";
+    }
+
+    return implode( ',', $names );
+  }
+
+  /** SQL expression for the unprefixed name of information_schema.TABLES t.TABLE_NAME.
+   * @return string
+   */
+  private static function unprefixedTableName() {
+    global $wpdb;
+    $p = $wpdb->prefix;
+    $b = $wpdb->base_prefix;
+
+    return "CASE WHEN t.TABLE_NAME IN ('{$b}users','{$b}usermeta')
+                 THEN SUBSTRING(t.TABLE_NAME, " . ( strlen( $b ) + 1 ) . ")
+                 ELSE REPLACE(t.TABLE_NAME, '$p', '') END";
   }
 
   /** Get version information from the database server
@@ -181,13 +233,13 @@ class ImfsQueries {
     }
     /* work out whether we have Antelope or Barracuda InnoDB format */
     /* mariadb 10.3 + */
-    if ( $isMaria && version_compare( $version_string, '10.3.0', 'ge' ) ) {
+    if ( $isMaria && version_compare( $version_string, '10.3.0', '>=' ) ) {
       $results->unconstrained = 1;
 
       return ImfsQueries::makeNumeric( $results );
     }
     /* mariadb 10.2 or before */
-    if ( $isMaria && version_compare( $version_string, '10.0.0', 'ge' ) ) {
+    if ( $isMaria && version_compare( $version_string, '10.0.0', '>=' ) ) {
 
       $results->unconstrained = ImfsQueries::hasLargePrefix();
 
@@ -306,7 +358,7 @@ class ImfsQueries {
     $p = $wpdb->prefix;
 
     return
-      "SELECT REPLACE(t.TABLE_NAME, '$p', '') AS 'table',
+      "SELECT " . self::unprefixedTableName() . " AS 'table',
                '$p' AS 'prefix',
                 MAX(t.TABLE_ROWS) AS 'count',
                 MAX(p.CARDINALITY) AS distinct_id,
@@ -337,8 +389,7 @@ class ImfsQueries {
 						AND t.TABLE_NAME = autoload.TABLE_NAME
              WHERE t.TABLE_SCHEMA = DATABASE() 
                AND t.TABLE_NAME IN 
-               ('{$p}postmeta','{$p}termmeta','{$p}usermeta' ,'{$p}posts','{$p}comments', '{$p}options', '{$p}users', '{$p}commentmeta', 
-                 '{$p}woocommerce_order_itemmeta','{$p}wc_orders_meta','{$p}automatewoo_log_meta')
+               (" . self::tableList() . ")
              GROUP BY REPLACE(t.TABLE_NAME, 'wp_', '')";
   }
 
@@ -350,7 +401,7 @@ class ImfsQueries {
     $p = $wpdb->prefix;
 
     return
-      "SELECT REPLACE(t.TABLE_NAME, '$p', '') AS 'table',
+      "SELECT " . self::unprefixedTableName() . " AS 'table',
                '$p' AS 'prefix',
                 t.TABLE_ROWS AS 'count',
                 t.ENGINE AS engine,
@@ -358,8 +409,7 @@ class ImfsQueries {
                 t.TABLE_COLLATION AS collation
              FROM information_schema.TABLES t
              WHERE t.TABLE_SCHEMA = DATABASE() 
-               AND t.TABLE_NAME IN  ('{$p}postmeta','{$p}termmeta','{$p}usermeta' ,'{$p}posts','{$p}comments', '{$p}options', '{$p}users', '{$p}commentmeta', 
-                 '{$p}woocommerce_order_itemmeta','{$p}wc_orders_meta','{$p}automatewoo_log_meta')";
+               AND t.TABLE_NAME IN  (" . self::tableList() . ")";
   }
 
   public static function getTableFormatsQuery() {
@@ -441,9 +491,9 @@ class ImfsQueries {
                 WHEN tc.CONSTRAINT_TYPE LIKE 'UNIQUE' THEN 1
                 ELSE 0 END is_unique,
             CONCAT ( 'ADD ',
-                CASE WHEN tc.CONSTRAINT_TYPE = 'UNIQUE' THEN CONCAT ('UNIQUE KEY ', s.INDEX_NAME)
+                CASE WHEN tc.CONSTRAINT_TYPE = 'UNIQUE' THEN CONCAT ('UNIQUE KEY `', s.INDEX_NAME, '`')
                      WHEN tc.CONSTRAINT_TYPE LIKE 'PRIMARY KEY' THEN tc.CONSTRAINT_TYPE
-                                         ELSE CONCAT ('KEY', ' ', s.INDEX_NAME) END,
+                                         ELSE CONCAT ('KEY', ' `', s.INDEX_NAME, '`') END,
                 ' (',
                 GROUP_CONCAT(
                   IF(s.SUB_PART IS NULL, s.COLUMN_NAME, CONCAT(s.COLUMN_NAME,'(',s.SUB_PART,')'))
@@ -452,7 +502,7 @@ class ImfsQueries {
                 ')'
                 ) `add`,
             CONCAT ( 'DROP ',
-                IF(tc.CONSTRAINT_TYPE LIKE 'PRIMARY KEY', tc.CONSTRAINT_TYPE, CONCAT ('KEY', ' ', s.INDEX_NAME))
+                IF(tc.CONSTRAINT_TYPE LIKE 'PRIMARY KEY', tc.CONSTRAINT_TYPE, CONCAT ('KEY `', s.INDEX_NAME, '`'))
                 ) `drop`
           FROM information_schema.STATISTICS s
           LEFT JOIN information_schema.TABLE_CONSTRAINTS tc
